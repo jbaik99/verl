@@ -1,7 +1,7 @@
 Performance Tuning Guide
 ==============================
 
-Last updated: 12/13/2026.
+Last updated: 12/30/2026.
 
 Author: `Guangming Sheng <https://github.com/PeterSH6>`_, `Jiali Zheng <https://github.com/CurryRice233>`_
 
@@ -26,6 +26,8 @@ In this section, we will discuss how to tune the performance of all the stages i
 9. Memory optimization for entropy calculation from logits
 
 10. Node-local low-precision gradient communication with VeOmni
+
+11. Pinned host memory for Megatron parameter offload
 
 Rollout Generation Tuning
 --------------------------
@@ -395,3 +397,22 @@ This processes the tensor in chunks of shape ``[chunk_size, voc]`` (e.g., 2048) 
 Additionally, during training, standard gradient checkpointing (``enable_gradient_checkpointing=True``) does not apply to entropy calculations. To reduce memory peaks in this context, set:
 ``actor_rollout_ref.actor.entropy_checkpointing = True``
 This enables entropy recomputation specifically for the entropy calculation, lowering memory usage during training.
+
+Pinned host memory for Megatron parameter offload
+-------------------------------------------------
+
+With ``actor_rollout_ref.actor.megatron.param_offload=True``, verl reuses a pinned CPU copy of each
+DDP parameter buffer. By default, PyTorch 2.14 rounds pinned allocations up to a power of two.
+A 600 MiB buffer can therefore occupy 1 GiB of host memory even between offloads.
+
+If host memory is tight, try these settings in the YAML file passed to ``ray job submit --runtime-env``.
+If you already set allocator options, append these to the same comma-separated list.
+
+.. code-block:: yaml
+
+   env_vars:
+     PYTORCH_CUDA_ALLOC_CONF: "pinned_max_round_threshold_mb:16,pinned_max_cached_size_mb:16"
+
+For pinned requests above 16 MiB, PyTorch now skips rounding and frees blocks instead of caching them.
+This affects rollout workers too and can slow repeated allocations. Compare step time and each worker's
+``torch.cuda.memory.host_memory_stats()["allocated_bytes.current"]`` at the same point after offload.
