@@ -456,6 +456,49 @@ def _clear_te_fp8_weight_workspaces(model_chunk):
     return cleared
 
 
+def _param_offload_sizes(numel: int, element_size: int) -> tuple[int, ...]:
+    """Limit pinned allocator padding with at most two transfers per flat parameter buffer."""
+    if numel * element_size <= 128 * 1024**2:
+        return (numel,)
+
+    # PyTorch rounds each pinned block up to a power of two for reuse. A buffer
+    # just above 8 GiB can hold 16 GiB for the whole run. Splitting off 8 GiB
+    # helps only if the remainder rounds to at most 4 GiB. This also bounds
+    # the savings from below (at least 64 MiB with the cutoff above).
+    head = 1 << (numel.bit_length() - 1)
+    tail = numel - head
+    if 0 < tail <= head // 2:
+        return head, tail
+    return (numel,)
+
+
+def _allocate_param_offload_buffer(param: torch.Tensor):
+    """Keep PyTorch in charge of pinning, reuse and asynchronous copy lifetime."""
+    # A caller that already limits rounding or caching may get an exact-size
+    # allocation. Splitting could put the tail back below that threshold.
+    configured = any(
+        "pinned_max_" in os.environ.get(key, "")
+        for key in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF", "PYTORCH_ALLOC_CONF")
+    )
+    if param.is_cuda and param.ndim == 1 and not configured and _can_safely_resize_storage(param):
+        sizes = _param_offload_sizes(param.numel(), param.element_size())
+        if len(sizes) == 2:
+            return tuple(torch.empty(n, dtype=param.dtype, device="cpu", pin_memory=True) for n in sizes)
+    return torch.empty(param.shape, dtype=param.dtype, device="cpu", pin_memory=True)
+
+
+def _param_offload_pairs(data: torch.Tensor, cpu_data):
+    """Pair views of a full parameter or snapshot with its persistent host storage."""
+    if isinstance(cpu_data, tuple):
+        # Check the full length before copying either piece. A one-element
+        # tail would otherwise silently broadcast during snapshot restore.
+        if data.ndim != 1:
+            raise ValueError(f"Expected a flat DDP parameter buffer, got {data.shape}")
+        views = data.split([part.numel() for part in cpu_data])
+        return zip(views, cpu_data, strict=True)
+    return ((data, cpu_data),)
+
+
 @torch.no_grad()
 def offload_megatron_model_to_cpu(models):
     """
@@ -470,49 +513,23 @@ def offload_megatron_model_to_cpu(models):
             model_chunk_all_buffers = [model_chunk.buffers, model_chunk.expert_parallel_buffers]
             for buffers in model_chunk_all_buffers:
                 for buffer in buffers:
-                    # offload parameters
-                    if buffer.param_data.storage().size() > 0:
-                        # Reuse a single pinned cpu_data buffer per DDP buffer.
-                        # The previous implementation reallocated cpu_data via
-                        # `.cpu().pin_memory()` on every offload. Python evaluates
-                        # the RHS before the assignment, so the new pinned block is
-                        # allocated while the old cpu_data is still referenced --
-                        # peak host memory at the moment of allocation is 2x
-                        # param_data size. On large Megatron models this transient
-                        # peak exceeds the cgroup limit and OOMKills the pod even
-                        # though steady-state usage would be 1x. Reallocating here
-                        # would re-trigger the same 2x peak, so we allocate at most
-                        # once per buffer and assert shape/dtype invariance on
-                        # subsequent calls -- a mismatch means a caller rebuilt
-                        # param_data under us, which is a bug we want surfaced
-                        # rather than silently worked around.
-                        existing = getattr(buffer.param_data, "cpu_data", None)
-                        if existing is None:
-                            buffer.param_data.cpu_data = torch.empty(
-                                buffer.param_data.size(),
-                                dtype=buffer.param_data.dtype,
-                                device="cpu",
-                                pin_memory=True,
-                            )
-                            buffer.param_data_size = buffer.param_data.storage().size()
-                        else:
-                            assert existing.shape == buffer.param_data.shape, (
-                                f"cpu_data shape {tuple(existing.shape)} != "
-                                f"param_data shape {tuple(buffer.param_data.shape)}; "
-                                "reallocating would reintroduce the 2x peak."
-                            )
-                            assert existing.dtype == buffer.param_data.dtype, (
-                                f"cpu_data dtype {existing.dtype} != "
-                                f"param_data dtype {buffer.param_data.dtype}; "
-                                "reallocating would reintroduce the 2x peak."
-                            )
-                        # Synchronous D2H copy into the preexisting pinned
-                        # buffer; must complete before resize_(0) frees the
-                        # GPU storage.
-                        buffer.param_data.cpu_data.copy_(buffer.param_data.data, non_blocking=False)
-                        buffer.param_data.storage().resize_(0)
+                    param = buffer.param_data
+                    if param.storage().size() > 0:
+                        # Allocate once. Replacing the old CPU copy before releasing it
+                        # would transiently double the pinned memory footprint (#6193).
+                        if getattr(param, "cpu_data", None) is None:
+                            param.cpu_data = _allocate_param_offload_buffer(param)
+                            buffer.param_data_size = param.storage().size()
 
-                    assert buffer.param_data_size == buffer.param_data.cpu_data.storage().size()
+                        # Finish every D2H copy before releasing the device storage.
+                        for src, dst in _param_offload_pairs(param, param.cpu_data):
+                            assert dst.shape == src.shape, f"cpu_data shape {dst.shape} != param_data shape {src.shape}"
+                            assert dst.dtype == src.dtype, f"cpu_data dtype {dst.dtype} != param_data dtype {src.dtype}"
+                            dst.copy_(src, non_blocking=False)
+                        param.storage().resize_(0)
+
+                    parts = param.cpu_data if isinstance(param.cpu_data, tuple) else (param.cpu_data,)
+                    assert buffer.param_data_size == sum(part.storage().size() for part in parts)
 
                     if buffer.grad_data.storage().size() > 0:
                         # if the grad_data size is already zero, we assume that it is already offloaded
@@ -574,7 +591,8 @@ def load_megatron_model_to_gpu(models, load_grad=True, load_frozen_params=True):
                     if buffer.param_data.storage().size() == 0:
                         buffer.param_data.storage().resize_(buffer.param_data_size)
                         # copy data from cpu to cuda
-                        buffer.param_data.copy_(buffer.param_data.cpu_data, non_blocking=True)
+                        for dst, src in _param_offload_pairs(buffer.param_data, buffer.param_data.cpu_data):
+                            dst.copy_(src, non_blocking=True)
 
             # Load frozen parameters that were offloaded (e.g. base model in LoRA/PEFT)
             if load_frozen_params:
@@ -1304,7 +1322,11 @@ def copy_megatron_model_to_cpu(models):
                     if buffer.param_data.storage().size() > 0:
                         buffer_state["param_data"] = buffer.param_data.data.cpu().clone().pin_memory()
                     else:
-                        buffer_state["param_data"] = buffer.param_data.cpu_data.clone().pin_memory()
+                        # Snapshots always own a single, independent tensor.
+                        snapshot = torch.empty_like(buffer.param_data, device="cpu", pin_memory=True)
+                        for dst, src in _param_offload_pairs(snapshot, buffer.param_data.cpu_data):
+                            dst.copy_(src)
+                        buffer_state["param_data"] = snapshot
 
                     buffer_list.append(buffer_state)
                 buffer_states.append(buffer_list)
@@ -1350,7 +1372,10 @@ def restore_megatron_model_from_cpu(models, cpu_state):
                         if buffer.param_data.storage().size() > 0:
                             buffer.param_data.data.copy_(buffer_state["param_data"].to(buffer.param_data.device))
                         else:
-                            buffer.param_data.cpu_data.copy_(buffer_state["param_data"])
+                            for src, dst in _param_offload_pairs(
+                                buffer_state["param_data"], buffer.param_data.cpu_data
+                            ):
+                                dst.copy_(src)
 
         elif not chunk_state["is_ddp"] and not isinstance(model_chunk, DDP):
             # Restore non-DDP models

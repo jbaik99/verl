@@ -1,7 +1,7 @@
 Verl LLM Best Practices (DAPO + Qwen3-235B)
 ===========================================
 
-Last updated: 11/03/2025.
+Last updated: 12/30/2026.
 
 Purpose
 -------
@@ -219,6 +219,13 @@ Megatron-related parameters
   - ``actor_rollout_ref.actor.megatron.param_offload`` / ``optimizer_offload``:
     Offload parameters and optimizer states to CPU when GPU memory is insufficient. Parameter offload also releases
     gradient buffers while the actor is inactive.
+    PyTorch can round pinned host allocations up to the next power of two.
+    For large flat CUDA parameter buffers, verl uses two persistent pinned
+    allocations when this saves at least 64 MiB under the default rounding policy.
+    For example, an 8.5 GiB buffer uses 8 GiB and 0.5 GiB blocks in place of
+    a 16 GiB block. This adds one copy per transfer. Setting either
+    ``pinned_max_round_threshold_mb`` or ``pinned_max_cached_size_mb`` in the
+    PyTorch allocator environment keeps the single-allocation path.
   - ``+actor_rollout_ref.actor.megatron.override_transformer_config.recompute_method`` / ``recompute_granularity`` / ``recompute_num_layers``:
     Gradient checkpointing controls. Enable (e.g., ``uniform``, ``full``, ``1``) to trade computation for memory.
   - ``+actor_rollout_ref.actor.megatron.override_transformer_config.moe_router_dtype`` / ``moe_shared_expert_overlap`` / ``moe_permute_fusion`` / ``moe_enable_deepep`` / ``moe_token_dispatcher_type``:
